@@ -69,6 +69,37 @@ impl PendingState {
         );
     }
 
+    /// Inserts account values with transaction lifecycle metadata.
+    pub fn insert_account_with_flags(
+        &mut self,
+        address: Address,
+        original: Option<AccountInfo>,
+        current: Option<AccountInfo>,
+        touched: bool,
+        created: bool,
+        selfdestructed: bool,
+    ) {
+        let code_changed = original.as_ref().map(|account| account.code_hash)
+            != current.as_ref().map(|account| account.code_hash);
+        self.accounts.insert(
+            address,
+            Account {
+                original,
+                present: current,
+                is_touched: touched,
+                is_destroyed: selfdestructed,
+                just_created: created,
+                code_changed: code_changed || created,
+                ..Account::default()
+            },
+        );
+        if selfdestructed {
+            self.selfdestructs.insert(address);
+        } else {
+            self.selfdestructs.remove(&address);
+        }
+    }
+
     /// Inserts a storage slot's transaction-boundary original and current values.
     pub fn insert_storage(&mut self, address: Address, key: Word, original: Word, current: Word) {
         self.storage.entry(address).or_default().slots.insert(
