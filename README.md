@@ -61,9 +61,11 @@ halt description. It changes only the JavaScript result context's halt error;
 successful/reverted execution and JavaScript engine errors retain their normal
 behavior.
 
-The inspector dependencies pin Boa 0.21.1 and Alloy trace types 2.4.2 to retain
-JavaScript error formatting and omit absent flat-call transaction hash/index
-fields rather than serialize them as null.
+The inspector dependencies pin Boa 0.21.1 and Alloy trace types 2.0.4 to retain
+NewL1's JavaScript error formatting and JSON schema, including omitted absent
+flat-call transaction hash/index fields. This embedding branch excludes
+Amsterdam-only state-gas trace fields and the `stateGasTracer` builtin.
+Interpreter state-gas accounting is unchanged.
 
 ## Feature flags
 
