@@ -60,6 +60,11 @@ EIP-161 clearing. The default still clears them during finalization.
 Execution-time EIP-161 rules, self-destruct finalization, and pre-EIP-161 account
 materialization are unchanged.
 
+`ethereum::eip7702::validate_one_auth` borrows the unsigned authorization and
+takes a lazy authority-recovery callback. Embeddings can reuse native
+authorization validation with signed or cached-recovered records without
+copying the authorization list or repeating recovery.
+
 ## Embedding trace results
 
 `JsInspector::json_result_with_halt_error` accepts the parent domain's finalized
