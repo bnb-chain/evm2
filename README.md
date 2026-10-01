@@ -50,6 +50,21 @@ Reverted touches do not survive their checkpoint.
 `BlockStateAccumulator` remains content-only: touch-only events do not create
 block deltas, and its account events have `touched: false`.
 
+`PendingState::insert_account_with_flags` takes owned original/current account
+values and their touched, created and self-destructed metadata. Embeddings that
+assemble detached results must preserve those flags for prestate diff traces.
+
+## Embedding trace results
+
+`JsInspector::json_result_with_halt_error` accepts the parent domain's finalized
+halt description. It changes only the JavaScript result context's halt error;
+successful/reverted execution and JavaScript engine errors retain their normal
+behavior.
+
+The inspector dependencies pin Boa 0.21.1 and Alloy trace types 2.4.2 to retain
+JavaScript error formatting and omit absent flat-call transaction hash/index
+fields rather than serialize them as null.
+
 ## Feature flags
 
 All features of the `evm2` crate are listed below. Use `default-features = false` to disable the default set.

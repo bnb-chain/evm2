@@ -285,6 +285,19 @@ impl JsInspector {
         Ok(to_serde_value(result, &mut self.ctx)?)
     }
 
+    /// Render a richer parent-domain halt reason without changing execution or JS errors.
+    pub fn json_result_with_halt_error<T: EvmTypesHost<Tx: Transaction>>(
+        &mut self,
+        res: &TxResultWithState<T>,
+        tx: &Recovered<T::Tx>,
+        block: &BlockEnv<T>,
+        db: &mut dyn DynDatabase,
+        halted_error: Option<String>,
+    ) -> Result<serde_json::Value, JsInspectorError> {
+        let result = self.result_with_halt_error(res, tx, block, db, halted_error)?;
+        Ok(to_serde_value(result, &mut self.ctx)?)
+    }
+
     /// Calls the result function and returns the result.
     pub fn result<T: EvmTypesHost<Tx: Transaction>>(
         &mut self,
@@ -292,6 +305,17 @@ impl JsInspector {
         tx: &Recovered<T::Tx>,
         block: &BlockEnv<T>,
         db: &mut dyn DynDatabase,
+    ) -> Result<JsValue, JsInspectorError> {
+        self.result_with_halt_error(res, tx, block, db, None)
+    }
+
+    fn result_with_halt_error<T: EvmTypesHost<Tx: Transaction>>(
+        &mut self,
+        res: &TxResultWithState<T>,
+        tx: &Recovered<T::Tx>,
+        block: &BlockEnv<T>,
+        db: &mut dyn DynDatabase,
+        halted_error: Option<String>,
     ) -> Result<JsValue, JsInspectorError> {
         let TxResultWithState { result, pending_state, .. } = res;
         let state = TxState::from_pending(pending_state);
@@ -307,7 +331,9 @@ impl JsInspector {
             error = Some("execution reverted".to_string());
             output_bytes = Some(result.output.clone());
         } else {
-            error = Some(format!("execution halted: {:?}", result.stop));
+            error = Some(
+                halted_error.unwrap_or_else(|| format!("execution halted: {:?}", result.stop)),
+            );
         }
 
         let kind = tx.kind();
