@@ -15,6 +15,7 @@ use crate::{
     version::GasId,
 };
 use alloc::vec::Vec;
+use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{Address, U256};
 
 /// Executes an EIP-7702 transaction using Ethereum rules.
@@ -233,10 +234,14 @@ pub struct AppliedAuth {
 /// Validates one authorization against current state without applying it. Returns
 /// `Some((authority, facts))` for an accepted authorization or `None` for a rejected one. Mirrors
 /// execution-specs `validate_authorization`.
+///
+/// Authority recovery is deferred until the chain ID and nonce checks pass. Borrowed signed or
+/// already-recovered authorizations can use this without copying their metadata.
 pub fn validate_one_auth<'a, T: EvmTypes>(
     host: &mut Evm<'a, T>,
     chain_id: u64,
-    authorization: &LazyAuthorization,
+    authorization: &Authorization,
+    recover_authority: impl FnOnce() -> Option<Address>,
 ) -> HandlerResult<Option<(Address, AppliedAuth)>> {
     if !authorization.chain_id().is_zero() && authorization.chain_id() != &U256::from(chain_id) {
         return Ok(None);
@@ -244,7 +249,7 @@ pub fn validate_one_auth<'a, T: EvmTypes>(
     if authorization.nonce() == u64::MAX {
         return Ok(None);
     }
-    let Some(authority) = authorization.authority() else {
+    let Some(authority) = recover_authority() else {
         return Ok(None);
     };
     let mut account = host.state.account(&authority)?;
@@ -454,7 +459,9 @@ pub fn apply_auth_list<'a, T: EvmTypes>(
     accounting: &mut impl AuthAccounting,
 ) -> HandlerResult<bool> {
     for authorization in authorizations {
-        let Some((authority, auth)) = validate_one_auth(host, chain_id, authorization)? else {
+        let Some((authority, auth)) =
+            validate_one_auth(host, chain_id, authorization.inner(), || authorization.authority())?
+        else {
             accounting.rejected();
             continue;
         };
