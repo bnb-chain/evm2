@@ -807,7 +807,10 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         &mut self,
         mut result: TxResult<T>,
     ) -> HandlerResult<ExecutedTx<'_, 'a, T>> {
-        if let Err(error) = self.state.finalize_transaction(self.execution_config.version()) {
+        if let Err(error) = self.state.finalize_transaction(
+            self.execution_config.version(),
+            self.execution_config.clear_empty_accounts,
+        ) {
             self.state.clear_transaction_state();
             return Err(error.into());
         }

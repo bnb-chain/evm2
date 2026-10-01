@@ -54,6 +54,12 @@ block deltas, and its account events have `touched: false`.
 values and their touched, created and self-destructed metadata. Embeddings that
 assemble detached results must preserve those flags for prestate diff traces.
 
+`ExecutionConfig::with_empty_account_clearing(false)` retains touched empty
+accounts and their storage changes when the embedding's state consumer owns
+EIP-161 clearing. The default still clears them during finalization.
+Execution-time EIP-161 rules, self-destruct finalization, and pre-EIP-161 account
+materialization are unchanged.
+
 ## Embedding trace results
 
 `JsInspector::json_result_with_halt_error` accepts the parent domain's finalized

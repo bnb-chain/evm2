@@ -879,7 +879,7 @@ impl<'a> State<'a> {
 
     #[cfg(test)]
     pub(crate) fn finalize_transaction_(&mut self, version: &Version) {
-        self.finalize_transaction(version).unwrap();
+        self.finalize_transaction(version, true).unwrap();
     }
 
     /// Applies transaction-finalization account-lifetime rules to the overlay.
@@ -889,13 +889,21 @@ impl<'a> State<'a> {
     /// transaction substate such as touches and selfdestructs, while finalization
     /// turns that substate into account deletions, storage wipes, balance-only
     /// selfdestruct resets (EIP-8246), or pre-EIP-161 empty-account materialization.
-    pub(crate) fn finalize_transaction(&mut self, version: &Version) -> DbResult<()> {
+    pub(crate) fn finalize_transaction(
+        &mut self,
+        version: &Version,
+        clear_empty_accounts: bool,
+    ) -> DbResult<()> {
         let selfdestructs = mem::take(&mut self.selfdestructs);
-        let touched: Vec<_> = self
-            .accounts
-            .iter()
-            .filter_map(|(&address, entry)| entry.is_touched.then_some(address))
-            .collect();
+        let eip161 = version.feature(EvmFeatures::EIP161);
+        let touched: Vec<_> = if clear_empty_accounts || !eip161 {
+            self.accounts
+                .iter()
+                .filter_map(|(&address, entry)| entry.is_touched.then_some(address))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let eip8246 = version.feature(EvmFeatures::EIP8246);
         for address in &selfdestructs {
@@ -913,7 +921,7 @@ impl<'a> State<'a> {
             self.storage(address).wipe();
         }
 
-        if version.feature(EvmFeatures::EIP161) {
+        if eip161 && clear_empty_accounts {
             for address in &touched {
                 // EIP-161 deletes touched dead accounts at transaction finalization.
                 let mut account = self.account(address)?;
@@ -923,7 +931,7 @@ impl<'a> State<'a> {
                     self.storage(address).wipe();
                 }
             }
-        } else {
+        } else if !eip161 {
             for address in &touched {
                 // Before EIP-161, touching a non-existent account materializes it as empty.
                 if !selfdestructs.contains(address) && !self.account(address)?.exists() {
@@ -1145,7 +1153,7 @@ mod tests {
         let checkpoint = state.checkpoint();
         state.account(&reverted).unwrap().touch();
         state.rollback(checkpoint, Version::base(SpecId::PRAGUE).features);
-        state.finalize_transaction(Version::base(SpecId::PRAGUE)).unwrap();
+        state.finalize_transaction(Version::base(SpecId::PRAGUE), true).unwrap();
 
         assert!(state.account(&touched).unwrap().is_touched());
         assert!(!state.account(&read).unwrap().is_touched());
@@ -1475,6 +1483,30 @@ mod tests {
         target.commit_transaction();
 
         assert_eq!(target.storage_slot_untracked(&address, &key).unwrap(), Word::from(22));
+    }
+
+    #[test]
+    fn deferred_empty_account_clearing_preserves_storage_changes() {
+        let address = Address::with_last_byte(42);
+        let key = Word::from(7);
+        let mut db = CacheDB::default();
+        db.insert_account_info(&address, AccountInfo::default());
+        db.insert_account_storage(&address, &key, &Word::from(3));
+        let mut state = State::new(db);
+        state.account(&address).unwrap().touch();
+        state.storage_slot(&address, key).unwrap().set(Word::from(9));
+        state.finalize_transaction(Version::base(SpecId::PRAGUE), false).unwrap();
+
+        assert!(state.account(&address).unwrap().exists());
+        assert!(state.account(&address).unwrap().is_touched());
+        {
+            let slot = state.storage_slot(&address, key).unwrap();
+            assert_eq!((slot.original(), slot.current()), (Word::from(3), Word::from(9)));
+        }
+        let pending = state.take_pending_state();
+        let mut committed = CacheDB::default();
+        committed.commit_source(&pending);
+        assert_eq!(committed.get_storage(&address, &key).unwrap(), Word::from(9));
     }
 
     #[test]
