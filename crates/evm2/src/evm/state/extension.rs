@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(state.account(&address).unwrap().get(), Some(&original));
 
         state.account(&address).unwrap().set_extension(changed.clone());
-        state.finalize_transaction(version).unwrap();
+        state.finalize_transaction(version, true).unwrap();
         let pending = state.take_pending_state();
         let mut block = BlockStateAccumulator::new();
         pending.visit(&mut block).unwrap();
@@ -149,7 +149,7 @@ mod tests {
         let mut state = State::new(CacheDB::default());
         let extension = AccountExtension::copy_from_slice(&[4; 32]);
         state.account(&address).unwrap().set_extension(extension.clone());
-        state.finalize_transaction(version).unwrap();
+        state.finalize_transaction(version, true).unwrap();
         assert!(!state.account(&address).unwrap().get().unwrap().is_empty());
         state.commit_transaction();
 
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(state.account(&address).unwrap().get().unwrap().extension, extension);
 
         state.account(&address).unwrap().set_extension(AccountExtension::new());
-        state.finalize_transaction(version).unwrap();
+        state.finalize_transaction(version, true).unwrap();
         assert!(state.account(&address).unwrap().get().is_none());
     }
 

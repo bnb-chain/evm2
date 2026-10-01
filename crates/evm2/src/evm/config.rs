@@ -131,6 +131,7 @@ where
 pub struct ExecutionConfig<T: EvmTypesHost> {
     base_spec_id: SpecId,
     pub(crate) version: Version,
+    pub(crate) clear_empty_accounts: bool,
     #[derive_where(skip)]
     pub(crate) instructions: &'static InstrTable<T>,
     #[derive_where(skip)]
@@ -165,6 +166,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
         Self {
             base_spec_id,
             version: Version::new(base_spec_id),
+            clear_empty_accounts: true,
             instructions: &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSTRUCTIONS[i],
             inspect_instructions:
                 &SelectorInstrTables::<T, F, CUSTOM_SPEC_ID>::INSPECT_INSTRUCTIONS[i],
@@ -178,6 +180,7 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
         Self {
             base_spec_id,
             version: Version::new(base_spec_id),
+            clear_empty_accounts: true,
             instructions: ConfigInstrTables::<T, C>::INSTRUCTIONS,
             inspect_instructions: ConfigInstrTables::<T, C>::INSPECT_INSTRUCTIONS,
         }
@@ -195,6 +198,16 @@ impl<T: EvmTypesHost> ExecutionConfig<T> {
     #[inline]
     pub const fn with_version(mut self, version: Version) -> Self {
         self.version = version;
+        self
+    }
+
+    /// Controls EIP-161 empty-account clearing at transaction finalization.
+    ///
+    /// Enabled by default. Disable when the state consumer owns empty-account clearing and needs
+    /// the unpruned transaction changes. Execution-time EIP-161 rules are unaffected.
+    #[inline]
+    pub const fn with_empty_account_clearing(mut self, enabled: bool) -> Self {
+        self.clear_empty_accounts = enabled;
         self
     }
 
