@@ -959,6 +959,7 @@ impl StateChangeSource for AccountStateChange {
             address: self.address,
             original: self.original.as_ref(),
             current: self.current.as_ref(),
+            touched: false,
             created: false,
             selfdestructed: false,
         })

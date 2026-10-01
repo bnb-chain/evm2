@@ -101,9 +101,8 @@ impl StateChangeSource for PendingState {
     /// The same code hash may be visited more than once when several accounts share bytecode; sinks
     /// key bytecode by hash, so repeated visits are idempotent.
     ///
-    /// Changed accounts — including created or selfdestructed accounts whose info ended up
-    /// unchanged — go through [`StateChangeSink::account`]; loaded-but-unchanged entries go
-    /// through the read callbacks.
+    /// Touched, changed, created and selfdestructed accounts go through
+    /// [`StateChangeSink::account`]; untouched, unchanged entries use the read callbacks.
     fn visit<S: StateChangeSink>(&self, sink: &mut S) -> Result<(), S::Error> {
         for (code_hash, code) in self.accounts.values().filter_map(Account::changed_code) {
             sink.bytecode(code_hash, code)?;
@@ -130,11 +129,12 @@ impl StateChangeSource for PendingState {
 
         for (&address, entry) in &self.accounts {
             let selfdestructed = self.selfdestructs.contains(&address);
-            if entry.is_changed() || entry.is_created() || selfdestructed {
+            if entry.is_touched || entry.is_changed() || entry.is_created() || selfdestructed {
                 sink.account(AccountChangeRef {
                     address,
                     original: entry.original.as_ref(),
                     current: entry.present.as_ref(),
+                    touched: entry.is_touched,
                     created: entry.is_created(),
                     selfdestructed,
                 })?;

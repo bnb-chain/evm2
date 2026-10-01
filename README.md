@@ -40,6 +40,16 @@ fn main() -> Result<()> {
 
 See [`crates/evm2/examples/custom_evm`](crates/evm2/examples/custom_evm) for the complete version.
 
+## Transaction state streams
+
+`ExecutedTx` streams account and storage reads as well as writes through
+`StateChangeSink`. `AccountChangeRef::touched` records transaction-level touch,
+including unchanged accounts, until the transaction is committed or discarded.
+Reverted touches do not survive their checkpoint.
+
+`BlockStateAccumulator` remains content-only: touch-only events do not create
+block deltas, and its account events have `touched: false`.
+
 ## Feature flags
 
 All features of the `evm2` crate are listed below. Use `default-features = false` to disable the default set.

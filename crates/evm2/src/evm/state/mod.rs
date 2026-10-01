@@ -937,11 +937,6 @@ impl<'a> State<'a> {
         // clears it at the end of the transaction lifecycle.
         self.selfdestructs = selfdestructs;
 
-        for address in touched {
-            if let Some(entry) = self.accounts.get_mut(&address) {
-                entry.is_touched = false;
-            }
-        }
         Ok(())
     }
 
@@ -980,11 +975,12 @@ impl<'a> State<'a> {
 
         for (&address, entry) in self.accounts.iter() {
             let selfdestructed = self.selfdestructs.contains(&address);
-            if entry.is_changed() || entry.is_created() || selfdestructed {
+            if entry.is_touched || entry.is_changed() || entry.is_created() || selfdestructed {
                 sink.account(AccountChangeRef {
                     address,
                     original: entry.original.as_ref(),
                     current: entry.present.as_ref(),
+                    touched: entry.is_touched,
                     created: entry.is_created(),
                     selfdestructed,
                 })?;
@@ -1108,6 +1104,69 @@ impl<'a> State<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SpecId;
+
+    #[derive(Default)]
+    struct Touches(AddressMap<bool>);
+
+    impl StateChangeSink for Touches {
+        type Error = core::convert::Infallible;
+
+        fn account(&mut self, change: AccountChangeRef<'_>) -> Result<(), Self::Error> {
+            self.0.insert(change.address, change.touched);
+            Ok(())
+        }
+
+        fn account_read(
+            &mut self,
+            address: Address,
+            _info: Option<&AccountInfo>,
+        ) -> Result<(), Self::Error> {
+            self.0.insert(address, false);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn finalized_touch_is_transaction_scoped() {
+        let touched = Address::with_last_byte(0x20);
+        let read = Address::with_last_byte(0x21);
+        let reverted = Address::with_last_byte(0x22);
+        let mut db = CacheDB::default();
+        for address in [touched, read, reverted] {
+            db.insert_account_info(
+                &address,
+                AccountInfo { balance: Word::from(1), ..AccountInfo::default() },
+            );
+        }
+        let mut state = State::new(db);
+        state.account(&read).unwrap();
+        state.account(&touched).unwrap().touch();
+        let checkpoint = state.checkpoint();
+        state.account(&reverted).unwrap().touch();
+        state.rollback(checkpoint, Version::base(SpecId::PRAGUE).features);
+        state.finalize_transaction(Version::base(SpecId::PRAGUE)).unwrap();
+
+        assert!(state.account(&touched).unwrap().is_touched());
+        assert!(!state.account(&read).unwrap().is_touched());
+        assert!(!state.account(&reverted).unwrap().is_touched());
+        let mut streamed = Touches::default();
+        state.visit_transaction_changes(&mut streamed).unwrap();
+        assert_eq!(streamed.0.get(&touched), Some(&true));
+        assert_eq!(streamed.0.get(&read), Some(&false));
+        assert_eq!(streamed.0.get(&reverted), Some(&false));
+
+        let pending = state.take_pending_state();
+        let mut detached = Touches::default();
+        pending.visit(&mut detached).unwrap();
+        assert_eq!(detached.0, streamed.0);
+        let mut block = BlockStateAccumulator::default();
+        pending.visit(&mut block).unwrap();
+        assert_eq!(block.accounts().count(), 0);
+        state.set_pending_state(pending);
+        state.commit_transaction();
+        assert!(!state.account(&touched).unwrap().is_touched());
+    }
 
     #[test]
     fn clone_preserves_state_and_detaches_database() {

@@ -15,6 +15,9 @@ pub struct AccountChangeRef<'a> {
     pub original: Option<&'a AccountInfo>,
     /// Account after the change. `None` is an explicit deletion.
     pub current: Option<&'a AccountInfo>,
+    /// Whether the account was touched during the transaction.
+    /// Block-level aggregation reports `false`.
+    pub touched: bool,
     /// Whether the account was created during the transaction.
     ///
     /// Only transaction-level sources report this; block-level aggregation loses per-transaction
@@ -73,7 +76,7 @@ pub trait StateChangeSink {
         Ok(())
     }
 
-    /// Observes an account the transaction loaded but left unchanged. `None` means the account
+    /// Observes an account the transaction loaded but did not touch or change. `None` means it
     /// was loaded as non-existent.
     ///
     /// Only transaction-level sources report reads; sinks that persist changes can ignore them.
