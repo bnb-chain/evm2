@@ -237,6 +237,7 @@ fn visit_block_changes<S: StateChangeSink>(
             original: delta.original.as_ref(),
             current: delta.current.as_ref(),
             // Block-level aggregation loses per-transaction lifecycle flags.
+            touched: false,
             created: false,
             selfdestructed: false,
         })?;

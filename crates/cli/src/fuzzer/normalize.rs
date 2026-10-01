@@ -223,6 +223,9 @@ impl StateChangeSink for CanonicalState {
         if change.current.is_none() && change.original.is_none() {
             return Ok(());
         }
+        if change.original == change.current && !change.created && !change.selfdestructed {
+            return Ok(());
+        }
         let account = change.current.map(|info| CanonicalAccount {
             balance: info.balance,
             nonce: info.nonce,
