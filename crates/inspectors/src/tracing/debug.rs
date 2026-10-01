@@ -1,6 +1,5 @@
 use crate::tracing::{
     FourByteInspector, MuxInspector, TracingInspector, TracingInspectorConfig, TransactionContext,
-    final_refunded,
 };
 #[cfg(feature = "js-tracer")]
 use alloc::boxed::Box;
@@ -10,7 +9,7 @@ use alloy_rpc_types_eth::TransactionInfo;
 use alloy_rpc_types_trace::geth::{
     CallConfig, FourByteFrame, GethDebugBuiltInTracerType, GethDebugTracerType,
     GethDebugTracingOptions, GethDefaultTracingOptions, GethTrace, NoopFrame, PreStateConfig,
-    StateGasTrace, erc7562::Erc7562Config, mux::MuxConfig,
+    erc7562::Erc7562Config, mux::MuxConfig,
 };
 use evm2::{
     DatabaseError, EvmTypes, EvmTypesHost, Inspector, NoopInspector, TxResultWithState,
@@ -38,8 +37,6 @@ pub enum DebugInspector {
     PreStateTracer(TracingInspector, PreStateConfig),
     /// Noop tracer
     Noop(NoopInspector),
-    /// EIP-8037 state-gas tracer
-    StateGasTracer(NoopInspector),
     /// Mux tracer
     Mux(MuxInspector, MuxConfig),
     /// FlatCallTracer
@@ -63,7 +60,6 @@ impl DebugInspector {
                 Self::PreStateTracer(inspector.clone(), *config)
             }
             Self::Noop(inspector) => Self::Noop(inspector.clone()),
-            Self::StateGasTracer(inspector) => Self::StateGasTracer(inspector.clone()),
             Self::Mux(inspector, config) => Self::Mux(inspector.clone(), config.clone()),
             Self::FlatCallTracer(inspector) => Self::FlatCallTracer(inspector.clone()),
             Self::Erc7562Tracer(inspector, config) => {
@@ -116,9 +112,6 @@ impl DebugInspector {
                         )
                     }
                     GethDebugBuiltInTracerType::NoopTracer => Self::Noop(NoopInspector::default()),
-                    GethDebugBuiltInTracerType::StateGasTracer => {
-                        Self::StateGasTracer(NoopInspector::default())
-                    }
                     GethDebugBuiltInTracerType::MuxTracer => {
                         let config = tracer_config
                             .into_mux_config()
@@ -194,7 +187,7 @@ impl DebugInspector {
             | Self::FlatCallTracer(inspector)
             | Self::Erc7562Tracer(inspector, _)
             | Self::Default(inspector, _) => inspector.fuse(),
-            Self::Noop(_) | Self::StateGasTracer(_) => {}
+            Self::Noop(_) => {}
             Self::Mux(inspector, config) => {
                 *inspector = MuxInspector::try_from_config(config.clone())?;
             }
@@ -243,13 +236,6 @@ impl DebugInspector {
                     .into()
             }
             Self::Noop(_) => NoopFrame::default().into(),
-            Self::StateGasTracer(_) => StateGasTrace {
-                gas_used: res.result.tx_gas_used(),
-                execution_gas_used: res.result.execution_gas_spent(),
-                state_gas_used: res.result.state_gas_spent(),
-                gas_refund: final_refunded(&res.result),
-            }
-            .into(),
             Self::Mux(inspector, _) => inspector
                 .try_into_mux_frame(res, db, tx_info)
                 .map_err(DebugInspectorError::Database)?
@@ -301,7 +287,6 @@ macro_rules! delegate {
             Self::Erc7562Tracer($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Default($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Noop($insp) => Inspector::<T>::$method($insp, $($arg),*),
-            Self::StateGasTracer($insp) => Inspector::<T>::$method($insp, $($arg),*),
             Self::Mux($insp, _) => Inspector::<T>::$method($insp, $($arg),*),
             #[cfg(feature = "js-tracer")]
             Self::Js($insp) => Inspector::<T>::$method(&mut **$insp, $($arg),*),
