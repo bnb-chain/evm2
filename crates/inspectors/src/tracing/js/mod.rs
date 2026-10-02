@@ -5,9 +5,8 @@ use crate::tracing::{
     config::TraceStyle,
     js::{
         bindings::{
-            CallFrame, Contract, FrameResult, JsEvmContext, OpcodeNames, PreStep,
-            ReusableCallFrame, ReusableEvmDb, ReusableFrameResult, ReusableStepLog, StepInfo,
-            StepSnapshot,
+            CallFrame, Contract, FrameResult, JsEvmContext, OpcodeNames, ReusableCallFrame,
+            ReusableEvmDb, ReusableFrameResult, ReusableStepLog, StepInfo,
         },
         builtins::{PrecompileList, register_builtins, to_serde_value},
     },
@@ -50,14 +49,6 @@ pub const LOOP_ITERATION_LIMIT: u64 = 200_000;
 ///
 /// Once exceeded, the function will throw an error.
 pub const RECURSION_LIMIT: usize = 10_000;
-
-/// Reused pre-execution data for one call depth. Parents remain pending during child execution.
-#[derive(Debug, Default)]
-struct PendingStep {
-    snapshot: StepSnapshot,
-    gas_spent_before: u64,
-    active: bool,
-}
 
 /// A javascript inspector that will delegate inspector functions to javascript functions
 ///
@@ -110,8 +101,12 @@ pub struct JsInspector {
     next_call_id: u64,
     /// Marker to track whether the precompiles have been registered.
     precompiles_registered: bool,
-    /// Pre-execution states captured in `step()` to be processed in `step_end()`.
-    pending_steps: Vec<PendingStep>,
+    /// PC of the current step, recorded in `step()` for the fault callback in `step_end()`.
+    last_step_pc: Option<usize>,
+    /// Total gas spent when the previous step callback ran. `getCost` reports the difference to
+    /// the current step, which is the gas the previous opcode consumed, as in the legacy REVM
+    /// inspector.
+    previous_gas_spent: u64,
 }
 
 impl core::fmt::Debug for JsInspector {
@@ -202,7 +197,8 @@ impl JsInspector {
             call_stack: Default::default(),
             next_call_id: 1,
             precompiles_registered: false,
-            pending_steps: Vec::new(),
+            last_step_pc: None,
+            previous_gas_spent: 0,
         })
     }
 
@@ -249,7 +245,8 @@ impl JsInspector {
         self.step_fn = step_fn;
         self.call_stack.clear();
         self.precompiles_registered = false;
-        self.pending_steps.clear();
+        self.last_step_pc = None;
+        self.previous_gas_spent = 0;
 
         Ok(())
     }
@@ -453,45 +450,73 @@ impl JsInspector {
 
 impl<T: EvmTypes> Inspector<T> for JsInspector {
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
-        if self.step_fn.is_none() {
+        // Recorded before the early return so the fault callback in `step_end` reports the pc of
+        // the step that faulted.
+        self.last_step_pc = Some(interp.pc());
+
+        let Some(step_fn) = &self.step_fn else {
             return;
-        }
-        let depth = usize::from(interp.message().depth);
-        if self.pending_steps.len() <= depth {
-            self.pending_steps.resize_with(depth + 1, PendingStep::default);
-        }
-        let pending = &mut self.pending_steps[depth];
-        pending.gas_spent_before = interp.gas().spent();
-        pending.active = true;
-        pending.snapshot.record(PreStep {
+        };
+
+        let spent = interp.gas().spent();
+        let call = self.call_stack.last().expect("call stack is empty");
+        let info = StepInfo {
             pc: interp.pc() as u64,
             op: interp.opcode(),
             gas_remaining: interp.gas().remaining(),
             refund: interp.gas().refunded() as u64,
-            stack: interp.stack().as_slice(),
-            memory: interp.memory().as_slice(),
+            // The step runs before the opcode executes, so the gas consumed since the previous
+            // step callback is the cost of the *previous* opcode, matching the legacy REVM
+            // inspector's `getCost`.
+            cost: spent.saturating_sub(self.previous_gas_spent),
+            depth: u64::from(interp.message().depth),
+            error: None,
+            caller: interp.message().caller,
+            contract: interp.message().destination,
+            value: call.contract.value,
+            input: &call.contract.input,
+            call_id: call.id,
+        };
+        self.previous_gas_spent = spent;
+
+        let (stack, memory, host) = interp.stack_memory_host();
+        let res = self.reusable_db.with_state_scope(host.state_mut(), || {
+            self.reusable_step_log.with_scope(stack.as_slice(), memory, info, || {
+                step_fn.call(
+                    &self.this,
+                    &[self.reusable_step_log.value(), self.reusable_db.value()],
+                    &mut self.ctx,
+                )
+            })
         });
+        if res.is_err() {
+            interp.set_stop(InstrStop::Revert);
+        }
     }
 
     fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
-        let Some(step_fn) = &self.step_fn else {
-            return;
-        };
-        let depth = usize::from(interp.message().depth);
-        let Some(pending) = self.pending_steps.get_mut(depth) else {
-            return;
-        };
-        if !core::mem::take(&mut pending.active) {
+        if self.step_fn.is_none() {
             return;
         }
-        let result = interp.result();
-        let is_revert = matches!(result, Err(stop) if stop.is_revert());
+        let Err(stop) = interp.result() else {
+            return;
+        };
+        if !stop.is_revert() {
+            return;
+        }
+
         let call = self.call_stack.last().expect("call stack is empty");
         let info = StepInfo {
-            cost: interp.gas().spent().saturating_sub(pending.gas_spent_before),
-            depth: depth as u64,
-            error: if is_revert { result.err().map(|err| format!("{err:?}")) } else { None },
-            op: is_revert.then_some(op::REVERT),
+            // The faulting step is reported as REVERT at the pc recorded before it executed.
+            pc: self.last_step_pc.unwrap_or_default() as u64,
+            op: op::REVERT,
+            gas_remaining: interp.gas().remaining(),
+            refund: interp.gas().refunded() as u64,
+            // `previous_gas_spent` was last set before this opcode ran, so the difference is its
+            // own cost.
+            cost: interp.gas().spent().saturating_sub(self.previous_gas_spent),
+            depth: u64::from(interp.message().depth),
+            error: Some(format!("{stop:?}")),
             caller: interp.message().caller,
             contract: interp.message().destination,
             value: call.contract.value,
@@ -499,25 +524,15 @@ impl<T: EvmTypes> Inspector<T> for JsInspector {
             call_id: call.id,
         };
         let (stack, memory, host) = interp.stack_memory_host();
-        let res = self.reusable_db.with_state_scope(host.state_mut(), || {
-            self.reusable_step_log.with_scope(
-                &mut pending.snapshot,
-                stack.as_slice(),
-                memory,
-                info,
-                || {
-                    let f = if is_revert { &self.fault_fn } else { step_fn };
-                    f.call(
-                        &self.this,
-                        &[self.reusable_step_log.value(), self.reusable_db.value()],
-                        &mut self.ctx,
-                    )
-                },
-            )
+        let _ = self.reusable_db.with_state_scope(host.state_mut(), || {
+            self.reusable_step_log.with_scope(stack.as_slice(), memory, info, || {
+                self.fault_fn.call(
+                    &self.this,
+                    &[self.reusable_step_log.value(), self.reusable_db.value()],
+                    &mut self.ctx,
+                )
+            })
         });
-        if !is_revert && res.is_err() && result.is_ok() {
-            interp.set_stop(InstrStop::Revert);
-        }
     }
 
     fn call(
@@ -1114,17 +1129,16 @@ mod tests {
 
     #[test]
     fn test_memory_limit() {
-        // Accessing out-of-bounds memory in the tracer results in an empty array.
-        // Since we invoke the JS step callback in step_end (after the opcode executes),
-        // a JS error on the final STOP opcode cannot revert the transaction — it has
-        // already completed. The transaction succeeds but the trace result is empty.
+        // Accessing out-of-bounds memory in the tracer throws in the step callback. The callback
+        // runs before the opcode executes, so the JS error reverts the transaction, as in the
+        // legacy inspector, and the trace result stays empty.
         let code = r#"{
             res: [],
             step: function(log) { if (log.op.toString() === 'STOP') { this.res.push(log.memory.slice(5, 1025 * 1024)) } },
             fault: function() {},
             result: function() { return this.res }
         }"#;
-        let res = run_trace(code, None, true);
+        let res = run_trace(code, None, false);
         assert_eq!(res, json!([]));
     }
 
@@ -1153,10 +1167,11 @@ mod tests {
         let res = run_trace(code, None, true);
 
         // The bytecode is: PUSH1 0x01, PUSH1 0x01, STOP
-        // Expected costs: PUSH1=3, PUSH1=3, STOP=0
+        // The cost reported at a step is the gas consumed since the previous step callback:
+        // the first step reports 0, then each opcode reports the previous opcode's 3.
         assert_eq!(
             res.as_array().unwrap().iter().map(|v| v.as_u64().unwrap_or(0)).collect::<Vec<u64>>(),
-            vec![3, 3, 0]
+            vec![0, 3, 3]
         );
     }
 

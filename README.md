@@ -78,6 +78,19 @@ flat-call transaction hash/index fields. This embedding branch excludes
 Amsterdam-only state-gas trace fields and the `stateGasTracer` builtin.
 Interpreter state-gas accounting is unchanged.
 
+JavaScript step callbacks run before their opcode executes. `getCost` reports
+gas consumed since the previous callback, including transitions between frames,
+matching the legacy inspector rather than the current opcode's eventual cost.
+Geth structured logs include forwarded child gas in CALL/CREATE `gasCost`;
+parity VM traces retain their post-merge gas model. REVERT steps omit the
+structured-log error field; halts retain their error descriptions.
+
+Calls to empty bytecode complete without entering the interpreter or recording
+a synthetic STOP. Explicit `0x00` bytecode remains an observed opcode, and
+empty CREATE initialization retains its existing frame behavior.
+Value transfers, precompile dispatch, and call/call-end inspector hooks still
+run on the empty-code path.
+
 ## Feature flags
 
 All features of the `evm2` crate are listed below. Use `default-features = false` to disable the default set.

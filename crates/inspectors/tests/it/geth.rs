@@ -1596,3 +1596,165 @@ fn test_geth_opcode_limit_ignores_named_tracers() {
         assert_eq!(config.step_limit, None);
     }
 }
+
+/// A call step's gasCost keeps the gas forwarded to the child spent: it is
+/// snapshotted before the child's unspent gas is credited back, so a child that
+/// returns everything still costs the full forwarded amount on top of the call's
+/// own charges. An explicit `STOP` in the callee is a real step at depth 2, while
+/// a call into empty code enters no frame and records no steps.
+#[test]
+fn test_geth_call_step_cost_includes_forwarded_gas() {
+    let caller = address!("1000000000000000000000000000000000000001");
+    let callee = address!("00000000000000000000000000000000000000ff");
+    // STATICCALL the callee with 0x42 (66) gas, then a final STOP.
+    let code = hex!("600060006000600060ff6042fa00");
+    for child_code in [Some(hex!("00").to_vec()), None] {
+        let context =
+            Context::mainnet().with_db(CacheDB::<EmptyDB>::default()).modify_db_chained(|db| {
+                db.insert_account_info(
+                    &caller,
+                    AccountInfo {
+                        balance: U256::from(1_000_000_000),
+                        code: Some(Bytecode::new_raw(code.to_vec().into())),
+                        ..Default::default()
+                    },
+                );
+                db.insert_account_info(
+                    &callee,
+                    AccountInfo {
+                        code: child_code.clone().map(|bytes| Bytecode::new_raw(bytes.into())),
+                        ..Default::default()
+                    },
+                );
+            });
+        let mut inspector = TracingInspector::new(TracingInspectorConfig::default_geth());
+        let result = context
+            .build_mainnet()
+            .with_inspector(&mut inspector)
+            .inspect_tx(TxEnv {
+                caller: Address::ZERO,
+                gas_limit: 200_000,
+                kind: TransactTo::Call(caller),
+                ..Default::default()
+            })
+            .unwrap()
+            .result;
+        assert!(result.is_success());
+
+        let frame = inspector.geth_builder().geth_traces(
+            result.tx_gas_used(),
+            result.output().cloned().unwrap_or_default(),
+            GethDefaultTracingOptions::default(),
+        );
+        let call_idx = frame
+            .struct_logs
+            .iter()
+            .position(|log| log.op == "STATICCALL")
+            .expect("staticcall step");
+        let call = &frame.struct_logs[call_idx];
+        assert_eq!(call.depth, 1);
+        let next_in_parent = frame.struct_logs[call_idx + 1..]
+            .iter()
+            .find(|log| log.depth == 1)
+            .expect("step after the call");
+        // Cold access (2600) plus the 66 gas forwarded; the callee returns all 66.
+        assert_eq!(call.gas_cost, call.gas - next_in_parent.gas + 66);
+
+        let child_steps: Vec<_> = frame.struct_logs.iter().filter(|log| log.depth == 2).collect();
+        match child_code {
+            Some(_) => {
+                assert_eq!(child_steps.len(), 1, "explicit STOP is one step");
+                assert_eq!(child_steps[0].op, "STOP");
+                assert_eq!(child_steps[0].gas, 66);
+                assert_eq!(child_steps[0].gas_cost, 0);
+            }
+            None => {
+                assert!(child_steps.is_empty(), "empty code enters no frame");
+            }
+        }
+    }
+}
+
+/// A transfer to an account without code produces no structlogs: the implicit
+/// STOP backing empty bytecode never executes.
+#[test]
+fn test_geth_transfer_to_empty_code_has_no_struct_logs() {
+    let sender = address!("1000000000000000000000000000000000000001");
+    let recipient = address!("00000000000000000000000000000000000000ff");
+    let context =
+        Context::mainnet().with_db(CacheDB::<EmptyDB>::default()).modify_db_chained(|db| {
+            db.insert_account_info(
+                &sender,
+                AccountInfo { balance: U256::from(1_000_000_000), ..Default::default() },
+            );
+            db.insert_account_info(
+                &recipient,
+                AccountInfo { balance: U256::from(1), ..Default::default() },
+            );
+        });
+    let mut inspector = TracingInspector::new(TracingInspectorConfig::default_geth());
+    let result = context
+        .build_mainnet()
+        .with_inspector(&mut inspector)
+        .inspect_tx(TxEnv {
+            caller: sender,
+            gas_limit: 100_000,
+            kind: TransactTo::Call(recipient),
+            value: U256::from(1),
+            ..Default::default()
+        })
+        .unwrap()
+        .result;
+    assert!(result.is_success());
+
+    let frame = inspector.geth_builder().geth_traces(
+        result.tx_gas_used(),
+        result.output().cloned().unwrap_or_default(),
+        GethDefaultTracingOptions::default(),
+    );
+    assert!(frame.struct_logs.is_empty());
+}
+
+/// A reverting step carries no error field; an exceptional halt does, with the
+/// legacy debug string.
+#[test]
+fn test_geth_structlog_error_field_only_for_halts() {
+    let contract = address!("1000000000000000000000000000000000000001");
+    for (code, terminal, expected_error) in [
+        (hex!("60006000fd").to_vec(), "REVERT", None),
+        (hex!("fe").to_vec(), "INVALID", Some("Some(InvalidFEOpcode)")),
+    ] {
+        let context =
+            Context::mainnet().with_db(CacheDB::<EmptyDB>::default()).modify_db_chained(|db| {
+                db.insert_account_info(
+                    &contract,
+                    AccountInfo {
+                        code: Some(Bytecode::new_raw(code.clone().into())),
+                        ..Default::default()
+                    },
+                );
+            });
+        let mut inspector = TracingInspector::new(TracingInspectorConfig::default_geth());
+        let result = context
+            .build_mainnet()
+            .with_inspector(&mut inspector)
+            .inspect_tx(TxEnv {
+                gas_limit: 100_000,
+                kind: TransactTo::Call(contract),
+                ..Default::default()
+            })
+            .unwrap()
+            .result;
+        assert!(!result.is_success());
+
+        let frame = inspector.geth_builder().geth_traces(
+            result.tx_gas_used(),
+            result.output().cloned().unwrap_or_default(),
+            GethDefaultTracingOptions::default(),
+        );
+        assert!(frame.failed);
+        let last = frame.struct_logs.last().expect("terminal step");
+        assert_eq!(last.op, terminal);
+        assert_eq!(last.error.as_deref(), expected_error);
+    }
+}

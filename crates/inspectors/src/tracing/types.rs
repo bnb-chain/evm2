@@ -728,13 +728,14 @@ impl CallTraceStep {
         )
     }
 
-    // Returns true if the status code is an error or revert, See [InstrStop::Revert]
+    // Returns true if the status code is an exceptional halt. A `REVERT` step is not an
+    // error: the structlog carries no error field for it, matching the legacy tracer.
     #[inline]
     pub(crate) const fn is_error(&self) -> bool {
         let Some(status) = self.status else {
             return false;
         };
-        !status.is_success()
+        status.is_halt()
     }
 
     /// Returns the error message if it is an erroneous result.

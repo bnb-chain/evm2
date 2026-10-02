@@ -1359,6 +1359,16 @@ impl<'a, T: EvmTypes> Evm<'a, T> {
         if self.contains_precompile(message) {
             return self.execute_call_precompile(checkpoint, message);
         }
+        // A call into empty code succeeds without entering a frame. Empty bytecode is
+        // backed by a single implicit STOP that must not execute, so observers see no
+        // steps for the frame, matching the legacy call-frame machinery's early return.
+        if message.code.is_empty() {
+            return Ok(Self::error_message_result(
+                InstrStop::Stop,
+                message.gas_limit,
+                message.reservoir,
+            ));
+        }
         let stop = self.run_interpreter(tx_env, message)?;
         Ok(self.finish_call_message_run(checkpoint, stop))
     }
