@@ -15,7 +15,6 @@ use alloc::{
     format,
     rc::Rc,
     string::{String, ToString},
-    vec::Vec,
 };
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256};
 use boa_engine::{
@@ -38,7 +37,7 @@ use evm2::{
     interpreter::{
         Word,
         opcode::{
-            OpCode, op as opcode,
+            OpCode,
             op::{PUSH0, PUSH32},
         },
     },
@@ -121,10 +120,8 @@ fn type_error(message: String) -> JsError {
 /// The object graph (`log.op`, `log.stack`, `log.memory`, `log.contract` and the getters) is built
 /// once, all callbacks read from a shared state that is refreshed for every step.
 ///
-/// The stack and memory are not copied per step. [`StepSnapshot::record`] saves the parts an
-/// opcode can overwrite (its stack inputs and the memory range it writes) before it executes, and
-/// [`Self::with_scope`] combines them with the post-execution stack and memory into the
-/// pre-execution view that geth exposes to `step`.
+/// The stack and memory are exposed directly from the interpreter: the step callback runs before
+/// the opcode executes, so they already hold the pre-execution values the JS API specifies.
 #[derive(Debug)]
 pub(crate) struct ReusableStepLog {
     state: Shared<StepLogState>,
@@ -184,21 +181,19 @@ impl ReusableStepLog {
         Ok(Self { state, object })
     }
 
-    /// Makes the post-execution `stack` and `memory` available to the JS object, so it can serve
-    /// the pre-execution view recorded by [`StepSnapshot::record`], and fills in the
-    /// remaining step data.
+    /// Makes the interpreter's current `stack` and `memory` available to the JS object, and fills
+    /// in the step data.
     ///
     /// Access is revoked before returning, including during unwinding. The guard stays internal
     /// so callers cannot leak it, and the input borrows remain live throughout the callback.
     pub(crate) fn with_scope<'a, R>(
         &'a self,
-        snapshot: &'a mut StepSnapshot,
         stack: &'a [U256],
         memory: &'a [u8],
         info: StepInfo<'_>,
         f: impl FnOnce() -> R,
     ) -> R {
-        assert!(self.state.borrow().stack.post.is_none(), "step scope is already active");
+        assert!(self.state.borrow().stack.is_none(), "step scope is already active");
         // SAFETY: boa requires 'static values, the guard removes the references from the shared
         // state when it is dropped and JS code only runs while the guard is alive.
         let stack: &'static [U256] =
@@ -208,15 +203,15 @@ impl ReusableStepLog {
 
         {
             let mut state = self.state.borrow_mut();
-            core::mem::swap(&mut state.snapshot, snapshot);
-            state.stack.post = Some(stack);
-            state.memory.post = Some(memory_slice);
+            state.stack = Some(stack);
+            state.memory = Some(memory_slice);
+            state.pc = info.pc;
+            state.op = info.op;
+            state.gas_remaining = info.gas_remaining;
+            state.refund = info.refund;
             state.cost = info.cost;
             state.depth = info.depth;
             state.error = info.error;
-            if let Some(op) = info.op {
-                state.op = op;
-            }
             state.contract.caller = info.caller;
             state.contract.contract = info.contract;
             state.contract.value = info.value;
@@ -227,7 +222,7 @@ impl ReusableStepLog {
             }
         }
 
-        let _scope = StepScope { state: &self.state, snapshot };
+        let _scope = StepScope { state: &self.state };
         f()
     }
 
@@ -236,34 +231,23 @@ impl ReusableStepLog {
     }
 }
 
-/// Pre-execution data of a step, see [`StepSnapshot::record`].
-#[derive(Debug)]
-pub(crate) struct PreStep<'a> {
-    /// Program counter before step execution
-    pub(crate) pc: u64,
-    /// Opcode to be executed
-    pub(crate) op: u8,
-    /// Remaining gas before step execution
-    pub(crate) gas_remaining: u64,
-    /// Gas refund counter before step execution
-    pub(crate) refund: u64,
-    /// Stack before step execution
-    pub(crate) stack: &'a [U256],
-    /// Memory before step execution
-    pub(crate) memory: &'a [u8],
-}
-
-/// Post-execution data of a step, see [`ReusableStepLog::with_scope`].
+/// Data of a step, see [`ReusableStepLog::with_scope`].
 #[derive(Debug)]
 pub(crate) struct StepInfo<'a> {
-    /// Gas cost of step execution
+    /// Program counter of the step
+    pub(crate) pc: u64,
+    /// Opcode of the step, faults are reported as `REVERT`
+    pub(crate) op: u8,
+    /// Remaining gas at the step
+    pub(crate) gas_remaining: u64,
+    /// Gas refund counter at the step
+    pub(crate) refund: u64,
+    /// Gas cost of the step: the gas consumed since the previous step callback
     pub(crate) cost: u64,
     /// Call depth
     pub(crate) depth: u64,
     /// Information about the error if one occurred
     pub(crate) error: Option<String>,
-    /// Overrides the recorded opcode, faults are reported as `REVERT`.
-    pub(crate) op: Option<u8>,
     /// Caller of the current call
     pub(crate) caller: Address,
     /// Address of the current call
@@ -281,21 +265,13 @@ pub(crate) struct StepInfo<'a> {
 #[must_use]
 struct StepScope<'a> {
     state: &'a Shared<StepLogState>,
-    snapshot: &'a mut StepSnapshot,
 }
 
 impl Drop for StepScope<'_> {
     fn drop(&mut self) {
         let mut state = self.state.borrow_mut();
-        state.stack.post = None;
-        state.memory.post = None;
-        // Keep the last scalar fields available through retained log objects, while returning
-        // the reusable stack/memory buffers to their call depth.
-        self.snapshot.pc = state.pc;
-        self.snapshot.op = state.op;
-        self.snapshot.gas_remaining = state.gas_remaining;
-        self.snapshot.refund = state.refund;
-        core::mem::swap(&mut state.snapshot, self.snapshot);
+        state.stack = None;
+        state.memory = None;
     }
 }
 
@@ -609,66 +585,75 @@ impl EvmDbState {
     }
 }
 
-/// Pre-execution data retained independently for each active call depth.
-#[derive(Debug, Default)]
-pub(crate) struct StepSnapshot {
-    op: u8,
-    pc: u64,
-    gas_remaining: u64,
-    refund: u64,
-    stack: StackView,
-    memory: MemoryView,
-}
-
-impl StepSnapshot {
-    /// Records everything about a step that must be captured before the opcode executes.
-    pub(crate) fn record(&mut self, step: PreStep<'_>) {
-        let PreStep { pc, op, gas_remaining, refund, stack, memory } = step;
-        let state = self;
-        state.pc = pc;
-        state.op = op;
-        state.gas_remaining = gas_remaining;
-        state.refund = refund;
-        state.stack.record(op, stack);
-        state.memory.record(op, stack, memory);
-    }
-}
-
 #[derive(Debug)]
 struct StepLogState {
-    snapshot: StepSnapshot,
+    pc: u64,
+    op: u8,
+    gas_remaining: u64,
+    refund: u64,
     cost: u64,
     depth: u64,
     error: Option<String>,
+    /// Live stack, only set while a callback runs.
+    stack: Option<&'static [U256]>,
+    /// Live memory, only set while a callback runs.
+    memory: Option<&'static [u8]>,
     contract: Contract,
     call_id: u64,
     op_names: OpcodeNames,
 }
 
-impl core::ops::Deref for StepLogState {
-    type Target = StepSnapshot;
-    fn deref(&self) -> &Self::Target {
-        &self.snapshot
-    }
-}
-
-impl core::ops::DerefMut for StepLogState {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.snapshot
-    }
-}
-
 impl StepLogState {
     fn new(op_names: OpcodeNames) -> Self {
         Self {
-            snapshot: StepSnapshot::default(),
+            pc: 0,
+            op: 0,
+            gas_remaining: 0,
+            refund: 0,
             cost: 0,
             depth: 0,
             error: None,
+            stack: None,
+            memory: None,
             contract: Contract::default(),
             call_id: 0,
             op_names,
         }
+    }
+
+    /// Returns the stack length, or 0 outside of a callback.
+    fn stack_len(&self) -> usize {
+        self.stack.map_or(0, <[U256]>::len)
+    }
+
+    /// Returns the item `idx` positions from the top of the stack.
+    fn stack_peek(&self, idx: usize) -> JsResult<U256> {
+        let Some(stack) = self.stack else {
+            return Err(type_error("tracer accessed stack outside of a callback".to_string()));
+        };
+        stack
+            .len()
+            .checked_sub(idx.saturating_add(1))
+            .and_then(|i| stack.get(i).copied())
+            .ok_or_else(|| {
+                type_error(format!(
+                    "tracer accessed out of bound stack: size {}, index {idx}",
+                    stack.len()
+                ))
+            })
+    }
+
+    /// Returns the memory length, or 0 outside of a callback.
+    fn memory_len(&self) -> usize {
+        self.memory.map_or(0, <[u8]>::len)
+    }
+
+    /// Returns the bytes of the given range, which must be within [`Self::memory_len`].
+    fn memory_bytes(&self, range: Range<usize>) -> JsResult<AlignedVec<u8>> {
+        let Some(memory) = self.memory else {
+            return Err(type_error("tracer accessed memory outside of a callback".to_string()));
+        };
+        Ok(AlignedVec::from_iter(0, range.map(|i| memory.get(i).copied().unwrap_or_default())))
     }
 }
 
@@ -696,134 +681,6 @@ impl OpcodeNames {
         });
         names[op as usize].clone()
     }
-}
-
-/// Pre-execution view of the stack, reconstructed from the post-execution stack and the items the
-/// opcode consumed.
-///
-/// An opcode only touches its top `inputs` items, so the pre-execution stack is the post-execution
-/// stack below those items followed by the saved inputs. This holds for halted opcodes too, which
-/// pop at most `inputs` items.
-#[derive(Debug, Default)]
-struct StackView {
-    /// Pre-execution length.
-    len: usize,
-    /// The top `saved.len()` pre-execution items, bottom to top.
-    saved: Vec<U256>,
-    /// Post-execution stack, only set while a callback runs.
-    post: Option<&'static [U256]>,
-}
-
-impl StackView {
-    fn record(&mut self, op: u8, stack: &[U256]) {
-        self.len = stack.len();
-        let inputs = OpCode::new(op).map_or(0, |op| op.inputs() as usize).min(stack.len());
-        self.saved.clear();
-        self.saved.extend_from_slice(&stack[stack.len() - inputs..]);
-    }
-
-    /// Returns the pre-execution length, or 0 outside of a callback.
-    const fn len(&self) -> usize {
-        if self.post.is_some() { self.len } else { 0 }
-    }
-
-    /// Returns the item `idx` positions from the top of the pre-execution stack.
-    fn peek(&self, idx: usize) -> JsResult<U256> {
-        let Some(post) = self.post else {
-            return Err(type_error("tracer accessed stack outside of a callback".to_string()));
-        };
-        let saved = self.saved.len();
-        let item = if idx < saved {
-            Some(self.saved[saved - 1 - idx])
-        } else {
-            (idx < self.len).then(|| post.get(self.len - 1 - idx).copied()).flatten()
-        };
-        item.ok_or_else(|| {
-            type_error(format!(
-                "tracer accessed out of bound stack: size {}, index {idx}",
-                self.len
-            ))
-        })
-    }
-}
-
-/// Pre-execution view of memory, reconstructed from the post-execution memory, the pre-execution
-/// length and the bytes the opcode overwrote.
-///
-/// Opcodes only ever expand memory or overwrite a single range, so restoring that range and
-/// truncating to the pre-execution length yields the pre-execution memory. Call output ranges are
-/// also saved because evm2 reports `step_end` after the child has returned.
-#[derive(Debug, Default)]
-struct MemoryView {
-    /// Pre-execution length.
-    len: usize,
-    /// Offset of `patch` in memory.
-    patch_offset: usize,
-    /// Pre-execution bytes of the range the opcode overwrites.
-    patch: Vec<u8>,
-    /// Post-execution memory, only set while a callback runs.
-    post: Option<&'static [u8]>,
-}
-
-impl MemoryView {
-    fn record(&mut self, op: u8, stack: &[U256], memory: &[u8]) {
-        self.len = memory.len();
-        self.patch.clear();
-        self.patch_offset = 0;
-        if let Some((offset, size)) = memory_write_range(op, stack)
-            && offset < memory.len()
-            && size > 0
-        {
-            let end = offset.saturating_add(size).min(memory.len());
-            self.patch_offset = offset;
-            self.patch.extend_from_slice(&memory[offset..end]);
-        }
-    }
-
-    /// Returns the pre-execution length, or 0 outside of a callback.
-    const fn len(&self) -> usize {
-        if self.post.is_some() { self.len } else { 0 }
-    }
-
-    /// Returns the pre-execution bytes of the given range, which must be within
-    /// [`Self::len`].
-    fn bytes(&self, range: Range<usize>) -> JsResult<AlignedVec<u8>> {
-        let Some(post) = self.post else {
-            return Err(type_error("tracer accessed memory outside of a callback".to_string()));
-        };
-        let patch = self.patch_offset..self.patch_offset + self.patch.len();
-        Ok(AlignedVec::from_iter(
-            0,
-            range.map(|i| {
-                if patch.contains(&i) {
-                    self.patch[i - self.patch_offset]
-                } else {
-                    post.get(i).copied().unwrap_or_default()
-                }
-            }),
-        ))
-    }
-}
-
-/// Returns the memory range `(offset, size)` the opcode overwrites, based on its pre-execution
-/// stack.
-///
-/// Returns `None` for opcodes that don't write to memory, or if the operands are out of range, in
-/// which case the opcode fails without writing.
-fn memory_write_range(op: u8, stack: &[U256]) -> Option<(usize, usize)> {
-    let peek = |n: usize| stack.len().checked_sub(n + 1).map(|i| stack[i]);
-    let (offset, size) = match op {
-        opcode::MSTORE => (peek(0)?, U256::from(32)),
-        opcode::MSTORE8 => (peek(0)?, U256::from(1)),
-        opcode::MCOPY | opcode::CALLDATACOPY | opcode::CODECOPY | opcode::RETURNDATACOPY => {
-            (peek(0)?, peek(2)?)
-        }
-        opcode::EXTCODECOPY => (peek(1)?, peek(3)?),
-        opcode::CALL | opcode::CALLCODE => (peek(5)?, peek(6)?),
-        opcode::DELEGATECALL | opcode::STATICCALL => (peek(4)?, peek(5)?),
-        _ => return None,
-    };
-    Some((usize::try_from(offset).ok()?, usize::try_from(size).ok()?))
 }
 
 #[derive(Debug, Default)]
@@ -863,12 +720,12 @@ fn build_step_op_object(state: Shared<StepLogState>, ctx: &mut Context) -> JsRes
 fn build_step_stack_object(state: Shared<StepLogState>, ctx: &mut Context) -> JsResult<JsObject> {
     let obj = JsObject::with_object_proto(ctx.intrinsics());
     let length = state_fn(ctx, state.clone(), 0, |state, _, _| {
-        Ok(JsValue::from(state.borrow().stack.len()))
+        Ok(JsValue::from(state.borrow().stack_len()))
     });
     let peek = state_fn(ctx, state, 1, |state, args, ctx| {
-        let len = state.borrow().stack.len();
+        let len = state.borrow().stack_len();
         let idx = parse_stack_index(args.get_or_undefined(0), len, ctx)?;
-        Ok(to_bigint(state.borrow().stack.peek(idx)?))
+        Ok(to_bigint(state.borrow().stack_peek(idx)?))
     });
 
     obj.set(js_string!("length"), length, false, ctx)?;
@@ -879,20 +736,20 @@ fn build_step_stack_object(state: Shared<StepLogState>, ctx: &mut Context) -> Js
 fn build_step_memory_object(state: Shared<StepLogState>, ctx: &mut Context) -> JsResult<JsObject> {
     let obj = JsObject::with_object_proto(ctx.intrinsics());
     let length = state_fn(ctx, state.clone(), 0, |state, _, _| {
-        Ok(JsValue::from(state.borrow().memory.len() as u64))
+        Ok(JsValue::from(state.borrow().memory_len() as u64))
     });
     let slice = state_fn(ctx, state.clone(), 2, |state, args, ctx| {
-        let len = state.borrow().memory.len();
+        let len = state.borrow().memory_len();
         let start = parse_memory_index(args.get_or_undefined(0), "start", len, ctx)?;
         let end = parse_memory_index(args.get_or_undefined(1), "end", len, ctx)?;
         if end < start || end > len {
             return Err(memory_out_of_bounds_error(len, start, end.saturating_sub(start)));
         }
-        let bytes = state.borrow().memory.bytes(start..end)?;
+        let bytes = state.borrow().memory_bytes(start..end)?;
         uint8_array_from_block(bytes, ctx)
     });
     let get_uint = state_fn(ctx, state, 1, |state, args, ctx| {
-        let len = state.borrow().memory.len();
+        let len = state.borrow().memory_len();
         let offset = parse_memory_index(args.get_or_undefined(0), "offset", len, ctx)?;
         let Some(end) = offset.checked_add(32) else {
             return Err(memory_out_of_bounds_error(len, offset, 32));
@@ -900,7 +757,7 @@ fn build_step_memory_object(state: Shared<StepLogState>, ctx: &mut Context) -> J
         if end > len {
             return Err(memory_out_of_bounds_error(len, offset, 32));
         }
-        let bytes = state.borrow().memory.bytes(offset..end)?;
+        let bytes = state.borrow().memory_bytes(offset..end)?;
         uint8_array_from_block(bytes, ctx)
     });
 
@@ -1100,12 +957,15 @@ mod tests {
     use crate::tracing::js::builtins::{
         bytes_from_value, json_stringify, register_builtins, to_serde_value,
     };
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
     use boa_engine::{Source, object::builtins::JsUint8Array};
     use core::convert::Infallible;
-    use evm2::evm::{CacheDB, Database, Db, EmptyDB};
+    use evm2::{
+        evm::{CacheDB, Database, Db, EmptyDB},
+        interpreter::opcode::op as opcode,
+    };
 
-    /// Records and enters a step with the given pre- and post-execution stack.
+    /// Enters a step with the given stack and memory.
     fn with_step<'a, R>(
         log: &'a ReusableStepLog,
         op: u8,
@@ -1114,24 +974,17 @@ mod tests {
         contract: &'a Contract,
         f: impl FnOnce() -> R,
     ) -> R {
-        let mut snapshot = StepSnapshot::default();
-        snapshot.record(PreStep {
-            pc: 0,
-            op,
-            gas_remaining: 0,
-            refund: 0,
-            stack,
-            memory: &memory.borrow(),
-        });
         log.with_scope(
-            &mut snapshot,
             stack,
             &memory.borrow(),
             StepInfo {
+                pc: 0,
+                op,
+                gas_remaining: 0,
+                refund: 0,
                 cost: 0,
                 depth: 0,
                 error: None,
-                op: None,
                 caller: contract.caller,
                 contract: contract.contract,
                 value: contract.value,
@@ -1568,79 +1421,5 @@ mod tests {
                 .unwrap()
             );
         }
-    }
-
-    #[test]
-    fn test_stack_view_reconstructs_pre_execution_stack() {
-        // SWAP1 touches the top two items, DUP1 one item, ADD two items
-        let pre = [U256::from(1), U256::from(2), U256::from(3)];
-        for (op, post) in [
-            (opcode::SWAP1, vec![U256::from(1), U256::from(3), U256::from(2)]),
-            (opcode::DUP1, vec![U256::from(1), U256::from(2), U256::from(3), U256::from(3)]),
-            (opcode::ADD, vec![U256::from(1), U256::from(5)]),
-            (opcode::POP, vec![U256::from(1), U256::from(2)]),
-            // halted before pushing, e.g. out of gas after popping the inputs
-            (opcode::MSTORE, vec![U256::from(1)]),
-            (opcode::STOP, pre.to_vec()),
-        ] {
-            let mut view = StackView::default();
-            view.record(op, &pre);
-            let post: &'static [U256] = post.leak();
-            view.post = Some(post);
-            assert_eq!(view.len(), 3);
-            for (idx, expected) in pre.iter().rev().enumerate() {
-                assert_eq!(view.peek(idx).unwrap(), *expected, "op {op:#x} idx {idx}");
-            }
-            assert!(view.peek(3).is_err());
-        }
-    }
-
-    #[test]
-    fn test_memory_view_reconstructs_pre_execution_memory() {
-        let pre: Vec<u8> = (0..64).collect();
-        // MSTORE at offset 16, expanding memory to 96 bytes
-        let mut post = pre.clone();
-        post[16..48].copy_from_slice(&[0xff; 32]);
-        post.resize(96, 0);
-        let stack = [U256::from(16)];
-
-        let mut view = MemoryView::default();
-        view.record(opcode::MSTORE, &stack, &pre);
-        assert_eq!(view.patch_offset, 16);
-        assert_eq!(view.patch, pre[16..48]);
-        view.post = Some(post.leak());
-
-        assert_eq!(view.len(), 64);
-        assert_eq!(view.bytes(0..64).unwrap().as_slice(), pre.as_slice());
-        assert_eq!(view.bytes(10..20).unwrap().as_slice(), &pre[10..20]);
-
-        // writes beyond the pre-execution length only expand memory
-        let mut view = MemoryView::default();
-        view.record(opcode::MSTORE, &[U256::from(64)], &pre);
-        assert!(view.patch.is_empty());
-
-        // MCOPY: dst = 0, src = 32, len = 8, operands are popped top first
-        let mut view = MemoryView::default();
-        view.record(opcode::MCOPY, &[U256::from(8), U256::from(32), U256::ZERO], &pre);
-        assert_eq!(view.patch_offset, 0);
-        assert_eq!(view.patch, pre[..8]);
-
-        // EXTCODECOPY: address, dst = 4, src = 0, len = 2
-        let mut view = MemoryView::default();
-        view.record(
-            opcode::EXTCODECOPY,
-            &[U256::from(2), U256::ZERO, U256::from(4), U256::from(1)],
-            &pre,
-        );
-        assert_eq!(view.patch_offset, 4);
-        assert_eq!(view.patch, pre[4..6]);
-
-        // out of range operands fail without writing
-        let mut view = MemoryView::default();
-        view.record(opcode::MSTORE, &[U256::MAX], &pre);
-        assert!(view.patch.is_empty());
-        let mut view = MemoryView::default();
-        view.record(opcode::MSTORE, &[], &pre);
-        assert!(view.patch.is_empty());
     }
 }

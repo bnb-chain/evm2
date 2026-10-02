@@ -90,6 +90,13 @@ impl<'a> GethTraceBuilder<'a> {
             // have depth N + 1. For example, steps inside of a top-level call should
             // have depth 1.
             let mut log = step.convert_to_geth_struct_log(opts, trace_node.trace.depth as u64 + 1);
+            // A call step's cost is snapshotted while the gas forwarded to the child is
+            // still spent, before the child's unspent gas is credited back to this frame.
+            // The recorded step cost nets that credit out, so add the gas the child
+            // returned back in.
+            if let Some(child) = call_child_id.map(|id| &self.nodes[id]) {
+                log.gas_cost += child.trace.gas_limit.saturating_sub(child.trace.gas_used);
+            }
 
             // Only touch the storage cache when updating it or emitting a storage snapshot.
             if opts.is_storage_enabled()
